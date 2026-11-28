@@ -3,8 +3,7 @@ package org.matrix.vector.impl.hooks
 import java.lang.reflect.Executable
 
 /**
- * Adapter for backward compatibility with [XposedBridge.LegacyApiSupport]. Contains state mutations
- * strictly for legacy module support.
+ * Callback state used by the legacy hook dispatcher.
  */
 class VectorLegacyCallback<T : Executable>(
     val method: T,

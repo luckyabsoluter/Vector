@@ -65,7 +65,7 @@ public class LegacyDelegateImpl implements LegacyFrameworkDelegate {
     @Override
     public Object processLegacyHook(Executable executable, Object thisObject, Object[] args, Object[] legacyHooks, OriginalInvoker invokeOriginal) {
         VectorLegacyCallback<Executable> callback = new VectorLegacyCallback<>(executable, thisObject, args);
-        XposedBridge.LegacyApiSupport<Executable> legacy = new XposedBridge.LegacyApiSupport<>(callback, legacyHooks);
+        LegacyApiSupport<Executable> legacy = new LegacyApiSupport<>(callback, legacyHooks);
 
         legacy.handleBefore();
 
