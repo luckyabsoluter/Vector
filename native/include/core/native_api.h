@@ -110,6 +110,7 @@ bool InstallNativeAPI(const lsplant::HookHandler &handler);
  * @param library_name The filename of the native module's .so file (e.g., "libmymodule.so").
  */
 void RegisterNativeLib(const std::string &library_name);
+void OnNativeLibraryLoaded(const std::string &library_path);
 
 /**
  * @brief A wrapper around DobbyHook.

@@ -1,6 +1,8 @@
 #include "core/native_api.h"
 
+#include <dlfcn.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <functional>
@@ -86,8 +88,11 @@ namespace {
 std::mutex g_module_registry_mutex;
 // List of callback functions provided by loaded native modules.
 std::list<NativeOnModuleLoaded> g_module_loaded_callbacks;
-// List of native library filenames that are registered as modules.
+// List of native library filenames that are registered as modules and pending initialization.
 std::list<std::string> g_module_native_libs;
+std::once_flag g_api_entries_once;
+void *g_do_dlopen_addr = nullptr;
+bool g_do_dlopen_hooked = false;
 
 // A smart pointer to a memory page that will hold the NativeAPIEntries struct.
 std::unique_ptr<void, std::function<void(void *)>> g_api_page(
@@ -123,41 +128,12 @@ void InitializeApiEntries() {
 }
 
 void RegisterNativeLib(const std::string &library_name) {
-    static bool is_initialized = []() {
-        InitializeApiEntries();
-
-        const auto *linker = ElfSymbolCache::GetLinker();
-        if (!linker) {
-            LOGE("Cannot initialize native API because the dynamic linker image is unavailable.");
-            return false;
-        }
-
-        return InstallNativeAPI(lsplant::InitInfo{
-            .inline_hooker =
-                [](void *target, void *replacement) {
-                    void *backup = nullptr;
-                    return HookInline(target, replacement, &backup) == 0 ? backup : nullptr;
-                },
-            .inline_unhooker = [](void *target) { return UnhookInline(target) == 0; },
-            .art_symbol_resolver = [linker](auto symbol) {
-                return linker->getSymbAddress(symbol);
-            },
-            .art_symbol_prefix_resolver = [linker](auto prefix) {
-                return linker->getSymbPrefixFirstAddress(prefix);
-            },
-        });
-    }();
-
-    if (!is_initialized) {
-        LOGE("Cannot register module '{}' because native API failed to initialize.",
-             library_name.c_str());
-        return;
-    }
+    std::call_once(g_api_entries_once, InitializeApiEntries);
 
     std::lock_guard<std::mutex> lock(g_module_registry_mutex);
-    // The list is walked on every dlopen in the process and never shrinks - there is no
+    // The list is walked on every library load in the process and never shrinks - there is no
     // unregistration, and hot reload records a module's names again for each new generation - so
-    // without this it grows without bound and every dlopen pays for the duplicates.
+    // without this it grows without bound and every load pays for the duplicates.
     if (std::find(g_module_native_libs.begin(), g_module_native_libs.end(), library_name) !=
         g_module_native_libs.end()) {
         LOGD("Native module library '{}' is already registered.", library_name.c_str());
@@ -175,6 +151,51 @@ bool HasEnding(std::string_view fullString, std::string_view ending) {
     return false;
 }
 
+void OnNativeLibraryLoaded(const std::string &library_path) {
+    if (library_path.empty()) return;
+
+    std::lock_guard<std::mutex> lock(g_module_registry_mutex);
+    bool matched = false;
+    for (auto it = g_module_native_libs.begin(); it != g_module_native_libs.end(); ++it) {
+        if (HasEnding(library_path, *it)) {
+            matched = true;
+            g_module_native_libs.erase(it);
+            break;
+        }
+    }
+
+    if (!matched && g_module_loaded_callbacks.empty()) return;
+
+    void *handle = dlopen(library_path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (matched) {
+        LOGI("Detected registered native module being loaded: '{}'", library_path.c_str());
+        void *init_sym = handle ? dlsym(handle, "native_init") : nullptr;
+        if (init_sym == nullptr) {
+            ElfImage img(library_path);
+            if (img.IsValid()) {
+                init_sym = img.getSymbAddress("native_init");
+            }
+        }
+        if (init_sym == nullptr) {
+            LOGW("Library '{}' matches a module name but does not export 'native_init'.",
+                 library_path.c_str());
+        } else {
+            auto native_init = reinterpret_cast<NativeInit>(init_sym);
+            if (auto callback = native_init(g_native_api_entries)) {
+                g_module_loaded_callbacks.push_back(callback);
+                LOGI("Initialized native module '{}' and registered its callback.",
+                     library_path.c_str());
+            }
+        }
+    }
+
+    if (handle != nullptr) {
+        for (const auto &callback : g_module_loaded_callbacks) {
+            callback(library_path.c_str(), handle);
+        }
+    }
+}
+
 inline static auto do_dlopen_hook =
     "__dl__Z9do_dlopenPKciPK17android_dlextinfoPKv"_sym.hook->*
     []<lsplant::Backup auto backup>(const char *name, int flags, const void *extinfo,
@@ -187,9 +208,10 @@ inline static auto do_dlopen_hook =
 
     std::lock_guard<std::mutex> lock(g_module_registry_mutex);
 
-    for (std::string_view module_lib : g_module_native_libs) {
-        if (HasEnding(lib_name, module_lib)) {
+    for (auto it = g_module_native_libs.begin(); it != g_module_native_libs.end(); ++it) {
+        if (HasEnding(lib_name, *it)) {
             LOGI("Detected registered native module being loaded: '{}'", lib_name.c_str());
+            g_module_native_libs.erase(it);
             void *init_sym = dlsym(handle, "native_init");
             if (init_sym == nullptr) {
                 LOGW("Library '{}' matches a module name but does not export 'native_init'.",
@@ -203,6 +225,21 @@ inline static auto do_dlopen_hook =
                      lib_name.c_str());
             }
             break;
+        }
+    }
+
+    if (g_module_native_libs.empty() && g_module_loaded_callbacks.empty() && g_do_dlopen_hooked &&
+        g_do_dlopen_addr != nullptr) {
+        if (UnhookInline(g_do_dlopen_addr) == 0) {
+            g_do_dlopen_hooked = false;
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (page_size > 0) {
+                auto page_start = reinterpret_cast<uintptr_t>(g_do_dlopen_addr) &
+                                  ~static_cast<uintptr_t>(page_size - 1);
+                madvise(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_size),
+                        MADV_DONTNEED);
+            }
+            LOGI("Unhooked do_dlopen after all pending native modules initialized.");
         }
     }
 
