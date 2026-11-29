@@ -1,9 +1,12 @@
 #include "core/native_api.h"
 
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <memory>
@@ -149,6 +152,142 @@ bool HasEnding(std::string_view fullString, std::string_view ending) {
     return false;
 }
 
+namespace {
+
+uint32_t GnuHash(const char *name) {
+    uint32_t h = 5381;
+    for (const auto *s = reinterpret_cast<const unsigned char *>(name); *s != '\0'; ++s) {
+        h = (h << 5) + h + *s;
+    }
+    return h;
+}
+
+uint32_t ElfHash(const char *name) {
+    uint32_t h = 0;
+    for (const auto *s = reinterpret_cast<const unsigned char *>(name); *s != '\0'; ++s) {
+        h = (h << 4) + *s;
+        uint32_t g = h & 0xf0000000U;
+        if (g != 0) {
+            h ^= g >> 24;
+        }
+        h &= ~g;
+    }
+    return h;
+}
+
+template <typename T>
+const T *ResolveDynamicPtr(ElfW(Addr) load_bias, ElfW(Addr) val) {
+    if (val == 0) return nullptr;
+    if (val >= load_bias) {
+        return reinterpret_cast<const T *>(val);
+    }
+    return reinterpret_cast<const T *>(load_bias + val);
+}
+
+void *FindExportedSymbolInMemory(std::string_view library_path, const char *symbol_name) {
+    struct LookupCtx {
+        std::string_view target;
+        const char *symbol;
+        void *result = nullptr;
+    } ctx{library_path, symbol_name, nullptr};
+
+    auto slash = library_path.find_last_of('/');
+    if (slash != std::string_view::npos) {
+        ctx.target = library_path.substr(slash + 1);
+    }
+
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            auto *c = static_cast<LookupCtx *>(data);
+            if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
+            if (!HasEnding(info->dlpi_name, c->target)) return 0;
+
+            const ElfW(Dyn) *dyn = nullptr;
+            for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                    dyn = reinterpret_cast<const ElfW(Dyn) *>(info->dlpi_addr +
+                                                              info->dlpi_phdr[i].p_vaddr);
+                    break;
+                }
+            }
+            if (!dyn) return 0;
+
+            const ElfW(Sym) *symtab = nullptr;
+            const char *strtab = nullptr;
+            const uint32_t *sysv_hash = nullptr;
+            const uint32_t *gnu_hash = nullptr;
+
+            for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
+                switch (d->d_tag) {
+                    case DT_SYMTAB:
+                        symtab = ResolveDynamicPtr<ElfW(Sym)>(info->dlpi_addr, d->d_un.d_ptr);
+                        break;
+                    case DT_STRTAB:
+                        strtab = ResolveDynamicPtr<char>(info->dlpi_addr, d->d_un.d_ptr);
+                        break;
+                    case DT_HASH:
+                        sysv_hash = ResolveDynamicPtr<uint32_t>(info->dlpi_addr, d->d_un.d_ptr);
+                        break;
+                    case DT_GNU_HASH:
+                        gnu_hash = ResolveDynamicPtr<uint32_t>(info->dlpi_addr, d->d_un.d_ptr);
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (!symtab || !strtab) return 0;
+
+            if (gnu_hash) {
+                uint32_t nbuckets = gnu_hash[0];
+                uint32_t symoffset = gnu_hash[1];
+                uint32_t bloom_size = gnu_hash[2];
+                const auto *bloom = reinterpret_cast<const ElfW(Addr) *>(gnu_hash + 4);
+                const auto *buckets = reinterpret_cast<const uint32_t *>(bloom + bloom_size);
+                const auto *chains = buckets + nbuckets;
+
+                if (nbuckets > 0) {
+                    uint32_t h = GnuHash(c->symbol);
+                    uint32_t idx = buckets[h % nbuckets];
+                    if (idx >= symoffset) {
+                        for (;; ++idx) {
+                            const auto &sym = symtab[idx];
+                            uint32_t ch = chains[idx - symoffset];
+                            if ((ch | 1U) == (h | 1U) && sym.st_shndx != SHN_UNDEF &&
+                                std::strcmp(strtab + sym.st_name, c->symbol) == 0) {
+                                c->result = reinterpret_cast<void *>(info->dlpi_addr + sym.st_value);
+                                return 1;
+                            }
+                            if ((ch & 1U) != 0) break;
+                        }
+                    }
+                }
+            }
+
+            if (sysv_hash) {
+                uint32_t nbucket = sysv_hash[0];
+                const uint32_t *buckets = sysv_hash + 2;
+                const uint32_t *chains = buckets + nbucket;
+                if (nbucket > 0) {
+                    uint32_t h = ElfHash(c->symbol);
+                    for (uint32_t idx = buckets[h % nbucket]; idx != 0; idx = chains[idx]) {
+                        const auto &sym = symtab[idx];
+                        if (sym.st_shndx != SHN_UNDEF &&
+                            std::strcmp(strtab + sym.st_name, c->symbol) == 0) {
+                            c->result = reinterpret_cast<void *>(info->dlpi_addr + sym.st_value);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        },
+        &ctx);
+
+    return ctx.result;
+}
+
+}  // namespace
+
 void OnNativeLibraryLoaded(const std::string &library_path) {
     if (library_path.empty()) return;
 
@@ -171,6 +310,9 @@ void OnNativeLibraryLoaded(const std::string &library_path) {
     if (matched) {
         LOGI("Detected registered native module being loaded: '{}'", library_path.c_str());
         void *init_sym = handle ? dlsym(handle, "native_init") : nullptr;
+        if (init_sym == nullptr) {
+            init_sym = FindExportedSymbolInMemory(library_path, "native_init");
+        }
         if (init_sym == nullptr) {
             ElfImage img(library_path);
             if (img.IsValid()) {
